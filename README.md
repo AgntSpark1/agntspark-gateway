@@ -6,10 +6,13 @@ This service implements the REST API contract already assumed by
 [`agntspark-sdk`](../agntspark-sdk) and [`agntspark-console`](../agntspark-console):
 `Authorization: Bearer <token>` auth (accepting either a JWT session token or
 a long-lived API key), served under `/v1`. It's also the Control Plane: it
-owns agent identity/config in Postgres, drives
-[`agntspark-core`](../agntspark-core)'s Docker-backed `AgentRuntime` to
-actually deploy/scale/stop containers, and runs a background scheduler that
-health-checks and auto-scales running agents.
+owns agent identity/config in Postgres, drives the pinned
+[`agntspark-core`](https://github.com/AgntSpark1/agntspark-core) commit in
+`pyproject.toml` (`AgentRuntime`, Docker, single host) to create, redeploy,
+scale, and remove containers, and runs a background scheduler that
+health-checks running agents and, when an agent opted in, asks that runtime
+to auto-scale. There is no public stop or restart endpoint: delete stops and
+removes the containers.
 
 ## Quick start
 
@@ -35,8 +38,8 @@ Observability below.
 ## Production deploy (single host)
 
 `deploy/` holds a one-host production stack: Postgres + Redis + gateway +
-Caddy (auto-HTTPS, serves the console SPA and proxies `/v1/*` and
-`/healthz`). On a fresh Ubuntu 24.04 VM:
+Caddy (auto-HTTPS, serves the console SPA and proxies `/v1/*`, `/healthz`,
+and `/readyz`). On a fresh Ubuntu 24.04 VM:
 
 ```bash
 sudo API_DOMAIN=agntapi.agntspark.com AGENT_DOMAIN=run.agntspark.com bash deploy/bootstrap.sh
@@ -121,9 +124,14 @@ non-public gateway endpoints (`routers/ingress.py`):
   Limits and unflushed counts live in the gateway process
   (`security/ingress_limits.py`), matching its single-process deployment.
 
-Traffic goes straight from Caddy to the container over `agntspark-net`;
-the gateway is not on that network. Agents must listen on
-`DeployConfig.port` (default 8080).
+In the production stack, traffic goes straight from Caddy to the container
+over `agntspark-net`; the gateway is not on that network
+(`deploy/docker-compose.prod.yml`). The local `docker-compose.yml` does
+attach the gateway to `agntspark-net`. Caddy proxies to
+`<container-ip>:<DeployConfig.port>` (default 8080), so the process must
+listen on that port. The runtime still publishes container port `8080/tcp`
+on the host; production `daemon.json` binds published ports to
+`127.0.0.1`.
 
 Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
 
@@ -146,6 +154,8 @@ Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
 | `GET /v1/auth/registration` | none | `{mode}`: `open`, `invite` (register needs `invite_code`) or `closed` |
 | `POST /v1/auth/login` | none | `{email,password}` → JWT |
 | `GET /v1/auth/me` | Bearer (JWT or key) | current user |
+| `GET /healthz` | none | liveness |
+| `GET /readyz` | none | 200 only when Postgres answers |
 | `POST /v1/api-keys` | JWT only | mint a new API key (raw value shown once) |
 | `GET /v1/api-keys` | Bearer | list caller's own keys |
 | `DELETE /v1/api-keys/{id}` | Bearer | revoke a key |
@@ -155,6 +165,10 @@ Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
 | `GET /v1/admin/users` | admin | users with role, plan, active flag and agent count |
 | `PATCH /v1/admin/users/{id}` | admin | `{role?,plan?,is_active?}` (can't demote/deactivate yourself) |
 | `GET /v1/account/usage` | Bearer | caller's plan, limits, current usage and this month's metered usage |
+| `GET /v1/billing` | Bearer | plan, subscription status, whether Stripe is configured |
+| `POST /v1/billing/checkout` | JWT, developer+ | Stripe Checkout URL for the Pro price |
+| `POST /v1/billing/portal` | JWT, developer+ | Stripe customer-portal URL |
+| `POST /v1/billing/webhook` | Stripe signature | syncs `users.plan` from the subscription |
 | `POST /v1/agents` | Bearer | create (+ deploy immediately if `deploy` is given); `access` defaults to `private`, and then the response's `access_key` is the agent's first key (shown once) |
 | `GET /v1/agents` | Bearer | list caller's own agents (filter by `status`/`tag`) |
 | `GET /v1/agents/{id}` | Bearer | get one |
@@ -176,7 +190,10 @@ Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
 - **JWT** (`security/jwt.py`): HS256, 60 min expiry, issued at register/login.
 - **API keys** (`security/api_keys.py`): reuses `agntspark_core.auth.APIKey`'s
   `agnt_<token_urlsafe(32)>` format and SHA-256 hashing, backed by Postgres
-  instead of the in-memory `APIKeyStore` in agntspark-core.
+  instead of the in-memory `APIKeyStore` in agntspark-core. A key
+  authenticates as its owner and inherits that user's current role.
+  `scopes` are stored and returned; request handlers do not check them.
+  `last_used_at` is returned and never written.
 - A single `Authorization: Bearer <token>` header accepts either — the
   `agnt_` prefix unambiguously distinguishes an API key from a JWT.
 - **Registration mode** (`AGNTSPARK_GATEWAY_REGISTRATION_MODE`): `open`
@@ -185,16 +202,36 @@ Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
   consumes one use of an admin-issued `inv_…` code (stored only as SHA-256,
   row-locked, and counted in the same transaction as the new account); every
   bad-code case returns the same `403 INVALID_INVITE`.
-- **Roles are enforced**: new accounts are `developer`; creating, deploying,
-  scaling and deleting agents and minting/revoking API keys need
-  `developer`, `viewer` is read-only, `/v1/admin/*` needs `admin`.
+- **Roles are enforced**: new accounts are `developer`. Creating, deploying,
+  scaling, and deleting agents, changing access or rate limits, managing
+  agent access keys, minting API keys, and starting Checkout or the billing
+  portal need `developer`. A viewer can read agents, logs, metrics, usage,
+  and billing status, and can list or revoke that account's API keys.
+  `/v1/admin/*` needs `admin`.
 - **Plan quotas** (`plans.py`, `services/quota_service.py`): each user has a
-  `plan` (`free` or `pro`) limiting agent count, running replicas, total
-  vCPU/memory across running replicas, and per-replica CPU/memory. Checked
-  before create/deploy/scale (and before the scheduler auto-scales), so an
-  over-quota request returns `403 QUOTA_EXCEEDED` with
+  `plan` (`free` or `pro`). Limits below are the values in `plans.py`.
+  Checked before create/deploy/scale (and before the scheduler auto-scales),
+  so an over-quota request returns `403 QUOTA_EXCEEDED` with
   `details.{resource,limit,current,requested}` and changes nothing. Admins
   are exempt; admins set plans via `PATCH /v1/admin/users/{id}`.
+  `max_replicas` is the account-wide cap on running replicas, not a
+  per-agent cap. Quota checks read current usage and then act without a
+  lock, so two concurrent requests can overshoot slightly
+  (`quota_service.py`).
+
+  | Limit | Free | Pro |
+  |---|---|---|
+  | Agents | 3 | 20 |
+  | Running replicas (account) | 3 | 20 |
+  | Total vCPU | 3 | 16 |
+  | Total memory | 1536 MB | 8192 MB |
+  | CPU per replica | 1.0 | 2.0 |
+  | Memory per replica | 1024 MB | 4096 MB |
+  | Public URL requests/minute per agent | 300 | 3000 |
+
+  The monthly price is not stored in this repository. `plans.py` comments
+  that Pro is $29/month; Checkout charges whatever Stripe price
+  `AGNTSPARK_GATEWAY_STRIPE_PRICE_PRO` points at.
 - **Usage metering** (`services/metering_service.py`, table `usage_hours`):
   every scheduler tick adds running replicas × requested vCPU/memory × the
   seconds since the previous tick (capped at 3× the interval, so a stalled
@@ -203,16 +240,24 @@ Certificates (`AGENT_TLS`, written to `.env` by `bootstrap.sh`):
   buckets (`requests`) on each tick and at shutdown; a crash loses at most
   one interval's count. `GET /v1/account/usage` includes this month's
   replica-, vCPU- and memory-GB-hours and requests under `period`.
+  Metering is reported only. Nothing in this service invoices those hours
+  or requests, and there is no prepaid balance or per-token charge.
 - **Billing** (`services/billing_service.py`, `routers/billing.py`): Stripe
   subscriptions for the `pro` plan. `POST /v1/billing/checkout` returns a
   Stripe Checkout URL (creating the Stripe customer once),
   `POST /v1/billing/portal` a customer-portal URL, and
   `POST /v1/billing/webhook` (signature-verified) keeps `users.plan` in sync:
-  `active`/`trialing`/`past_due` → `pro`, anything else → `free`. Disabled
+  `active`/`trialing`/`past_due` → `pro`, anything else → `free`.
+  `past_due` keeps Pro while Stripe retries the payment. There is no
+  separate grace-period clock in this service. Upgrade and cancel happen
+  in Stripe Checkout and the customer portal; the webhook applies the
+  result. Subscription events are applied from Stripe's current
+  subscription state, not from a possibly stale event snapshot. Disabled
   (503 `BILLING_NOT_CONFIGURED`, `GET /v1/billing` → `enabled: false`) until
   `AGNTSPARK_GATEWAY_STRIPE_SECRET_KEY` and `..._STRIPE_PRICE_PRO` are set;
   the webhook also needs `..._STRIPE_WEBHOOK_SECRET`. Downgrading doesn't stop
-  running agents — quotas only refuse new work.
+  running agents — quotas only refuse new work. Model-provider usage is
+  not billed here: the caller supplies the provider key (see below).
 
 See `agntspark_gateway/roles.py` for the `Role` (core) ↔ `"viewer"/"developer"/"admin"`
 (console) string mapping.
@@ -229,17 +274,54 @@ See `agntspark_gateway/roles.py` for the `Role` (core) ↔ `"viewer"/"developer"
   (`AGNTSPARK_GATEWAY_SCHEDULER_INTERVAL_SECONDS`, default 30s) that
   health-checks every active agent, syncs its DB status/replica count from
   live Docker state, and evaluates auto-scaling for agents with
-  `auto_scale: true`.
+  `auto_scale: true`. Health here means the container status is `running`
+  or `healthy`. Three consecutive unhealthy checks mark the agent
+  `crashed`. The scheduler does not restart a crashed container.
+- **Lifecycle.** `POST /v1/agents` stores the record and, if `deploy` is
+  present, starts containers. `POST /v1/agents/{id}/deploy` starts or
+  replaces the desired config and calls `AgentRuntime.deploy` again.
+  That runtime method creates containers named
+  `agntspark-<agent_id>-<index>` and does not stop or remove containers
+  already running for that agent, so redeploying a live agent can fail on
+  a name conflict. `POST /v1/agents/{id}/scale` adds or removes replicas
+  and will not scale below one replica. `DELETE /v1/agents/{id}` stops and
+  removes the containers, then deletes the row. `runtime.stop_agent`
+  exists in the gateway bridge and is unused by the HTTP API.
+- **What deploy actually applies.** The gateway passes replicas, image,
+  decrypted env, CPU, and memory into `AgentRuntime.deploy`. The pinned
+  core runtime sets Docker `mem_limit` and `memswap_limit` to the memory
+  limit, `cpu_quota` to `cpu * 100000` (Docker's default period), drops
+  all capabilities and adds back `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
+  `FSETID`, `KILL`, `SETGID`, `SETUID`, and `NET_BIND_SERVICE`, sets
+  `no-new-privileges`, and caps PIDs at 512. It does not set a read-only
+  root filesystem, a custom seccomp profile, or a non-default user
+  namespace. `runtime`, `framework`, `command`, `args`,
+  `health_check_path`, `gpu`, `gpu_type`, `disk_gb`, and
+  `ephemeral_storage_gb` are stored and returned; they are not passed to
+  Docker. `min_replicas` and `max_replicas` are stored too. Auto-scale
+  uses the core runtime defaults instead: minimum 1, maximum 10, scale up
+  above 75% average CPU, scale down below 22.5%, 60 second cooldown, one
+  replica per evaluation. The gateway checks plan headroom before asking
+  for another replica. This is CPU-threshold scaling on one host, not a
+  request-rate or multi-host autoscaler. Replica traffic is spread by
+  picking a random running container IP in `routers/ingress.py`.
 - **Secrets**: `DeployConfig.env` entries with `secret: true` are
   Fernet-encrypted (`security/secrets.py`) before being stored in the
   `agents` table and only decrypted right before container injection —
-  this is the MVP's "secret store." Generate a real production key with
+  this is the MVP's "secret store." The decrypted values are ordinary
+  container environment variables. Generate a real production key with
   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
   and set `AGNTSPARK_GATEWAY_SECRET_ENCRYPTION_KEY`.
+- **Isolation boundary.** Each replica is a Docker container that shares
+  the host kernel. Production keeps tenant containers off the `platform`
+  network (Postgres, Redis, gateway) and drops container-to-container
+  traffic on `agnt-agents` except to and from Caddy. The gateway mounts
+  the host Docker socket so it can start those siblings. Anyone who can
+  use that socket can control the host.
 - **Single-host, Docker-only.** `AgentRuntime` tracks containers in-memory
   on one Docker host — this matches the current single-VM production
-  target (`deploy/`). Kubernetes support (the docs' "K8s Pod
-  Manager") is future work, not implemented here or in agntspark-core.
+  target (`deploy/`). Kubernetes support is future work, not implemented
+  here.
 - **Default runtime image.** Omit both `image` and `build_path` to run
   `settings.docker_image` (`agntspark/agent-runtime`, built from
   agntspark-core's Dockerfile), which serves runtime contract v1
@@ -342,3 +424,10 @@ See `agntspark_gateway/roles.py` for the `Role` (core) ↔ `"viewer"/"developer"
 6. Log/metric streaming is poll-based (every 2s / `interval`s), not a true
    push from Docker's log-follow API — simpler, sufficient for the current
    scale, revisit if polling overhead becomes real.
+7. Redeploying a running agent does not remove its current containers
+   first. There is no stop or restart API.
+8. Stored deploy fields that Docker never receives: `command`, `args`,
+   `health_check_path`, GPU, disk, and the agent's own
+   `min_replicas`/`max_replicas`.
+9. API key `scopes` and `last_used_at` are stored or returned and are not
+   enforced or updated.
